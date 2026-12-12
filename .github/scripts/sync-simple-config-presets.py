@@ -2,7 +2,7 @@
 """Vendor Firmware_Unified's simple-config presets into the toolbox.
 
 Source:  <Firmware_Unified>/presets/generated/simple_config_presets.json
-         (schema "opendisplay.simple_config_presets" v1, contract in
+         (schema "opendisplay.simple_config_presets", contract in
          presets/simple_config/README.md there), or the `simple_config_presets.json`
          asset of a Firmware_Unified release.
 Output:  httpdocs/firmware/toolbox/simple_config_presets.json, and the new ids of
@@ -45,8 +45,9 @@ DROP_VIEW_FIELDS = ("framed_hex",)
 def slim(doc: dict) -> dict:
     if doc.get("schema") != SCHEMA:
         raise SystemExit(f"unexpected schema {doc.get('schema')!r}, want {SCHEMA!r}")
-    if doc.get("schema_version") != 1:
-        raise SystemExit(f"unsupported schema_version {doc.get('schema_version')!r}; update httpdocs/js/od-simple-presets.js first")
+    version = doc.get("schema_version")
+    if type(version) is not int or version not in (1, 2):
+        raise SystemExit(f"unsupported schema_version {version!r}; update httpdocs/js/od-simple-presets.js first")
     for sec in ("boards", "displays", "power"):
         if not isinstance(doc.get(sec), list):
             raise SystemExit(f"no {sec}[] in the presets file")

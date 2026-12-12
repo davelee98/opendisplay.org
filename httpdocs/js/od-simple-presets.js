@@ -1,5 +1,5 @@
 // The simple-config presets from Firmware_Unified (presets/generated/simple_config_presets.json,
-// schema "opendisplay.simple_config_presets" v1, contract in presets/simple_config/README.md
+// schema "opendisplay.simple_config_presets", contract in presets/simple_config/README.md
 // there), vendored as /firmware/toolbox/simple_config_presets.json by
 // .github/scripts/sync-simple-config-presets.py.
 //
@@ -19,7 +19,13 @@
   'use strict';
 
   const SCHEMA = 'opendisplay.simple_config_presets';
-  const SCHEMA_VERSION = 1;
+
+  function checkSchema(doc) {
+    if (!doc || doc.schema !== SCHEMA) throw new Error('simple-config presets: unexpected schema ' + (doc && doc.schema));
+    if (doc.schema_version !== 1 && doc.schema_version !== 2) {
+      throw new Error('simple-config presets: unsupported schema_version ' + doc.schema_version + '; update od-simple-presets.js first');
+    }
+  }
 
   // Board packet id -> the legacy key of its first instance. Further instances go to
   // extraPackets, as the hand-written presets did.
@@ -172,10 +178,7 @@
    * @returns {{driverBoards:object[], displays:object[], powerOptions:object[], source:object}}
    */
   function toToolboxPresets(doc, schema) {
-    if (!doc || doc.schema !== SCHEMA) throw new Error('simple-config presets: unexpected schema ' + (doc && doc.schema));
-    if (Number(doc.schema_version) !== SCHEMA_VERSION) {
-      throw new Error('simple-config presets: unsupported schema_version ' + doc.schema_version + '; update od-simple-presets.js first');
-    }
+    checkSchema(doc);
     if (!schema || !schema.packet_types) throw new Error('simple-config presets: the toolbox schema is not loaded');
     const byIndex = (a, b) => a.index - b.index;
     return {
@@ -222,7 +225,7 @@
    * defaults, read from the file's canonical `fields` (no toolbox schema needed).
    */
   function toLightPresets(doc) {
-    if (!doc || doc.schema !== SCHEMA) throw new Error('simple-config presets: unexpected schema ' + (doc && doc.schema));
+    checkSchema(doc);
     const byIndex = (a, b) => a.index - b.index;
     return {
       driverBoards: (doc.boards || []).map(b => {
@@ -245,5 +248,5 @@
     };
   }
 
-  return { SCHEMA, SCHEMA_VERSION, decodeBody, toToolboxPresets, toLightPresets, offeredOn, boardDisplays };
+  return { SCHEMA, decodeBody, toToolboxPresets, toLightPresets, offeredOn, boardDisplays };
 }));

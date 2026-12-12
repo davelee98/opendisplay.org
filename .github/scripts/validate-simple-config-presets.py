@@ -77,6 +77,10 @@ def from_vendored(doc: dict[str, Any]) -> dict[str, Any]:
     """simple_config_presets.json -> the sections and field names checked below."""
     if doc.get("schema") != "opendisplay.simple_config_presets":
         raise SystemExit(f"error: unexpected presets schema {doc.get('schema')!r}")
+    version = doc.get("schema_version")
+    if type(version) is not int or version not in (1, 2):
+        raise SystemExit(f"unsupported schema_version {version!r}; update httpdocs/js/od-simple-presets.js first")
+
     def fields(x: dict[str, Any], key: str) -> Any:
         return (x.get("fields") or {}).get(key)
     out: dict[str, Any] = {"driverBoards": [], "displays": [], "powerOptions": []}

@@ -5,6 +5,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -19,11 +20,82 @@ const schema = H.schemaOf();
 const presets = SP.toToolboxPresets(doc, schema);
 const hex = b => Buffer.from(b).toString('hex');
 
-test('vendored file: the upstream schema, v1, no framed_hex', () => {
+test('vendored file: a supported upstream schema with no framed_hex', () => {
   assert.equal(doc.schema, SP.SCHEMA);
-  assert.equal(doc.schema_version, SP.SCHEMA_VERSION);
+  assert.ok([1, 2].includes(doc.schema_version));
   for (const d of doc.displays) for (const v of Object.values(d.drive || {})) assert.equal(v.framed_hex, undefined, d.id);
-  assert.throws(() => SP.toToolboxPresets(Object.assign({}, doc, { schema_version: 2 }), schema), /schema_version/);
+});
+
+function flashPresets(version) {
+  const boards = [
+    ['spi-nor', [0, 0, 0, 1, 9, 10, 11, 255, 0, 0, 0, 0, 12, 13, 14, 0]],
+    ['sd-card', [0, 1, 0, 8, 5, 6, 7, 8, 1, 0, 0, 0, 9, 0, 0, 10]]
+  ].map(([id, body], i) => {
+    const [miso_pin, wp_pin, hold_pin, card_detect_pin] = body.slice(12);
+    const pins = version === 1 ? { reserved: body.slice(12) } : { miso_pin, wp_pin, hold_pin, card_detect_pin };
+    return {
+      id, name: id, index: i + 1,
+      fields: { flash_config: [{ flash_ic_type: body[1], ...pins }] },
+      packets: [{ id: 43, body_hex: hex([...body, ...new Array(16).fill(0)]) }]
+    };
+  });
+  return { schema: SP.SCHEMA, schema_version: version, boards, displays: [], power: [] };
+}
+
+test('v1 and v2 decode the same NOR and SD pins from board packets', () => {
+  const v1 = flashPresets(1), v2 = flashPresets(2);
+  const adapted = SP.toToolboxPresets(v2, schema);
+  assert.deepEqual(adapted, SP.toToolboxPresets(v1, schema));
+  assert.deepEqual(SP.toLightPresets(v2), SP.toLightPresets(v1));
+  assert.equal(SP.toLightPresets(v2).driverBoards.length, 2);
+  const tb = H.makeToolbox({ presets: adapted });
+  const pins = adapted.driverBoards.map((b, i) => {
+    const f = b.flashConfig;
+    assert.equal(hex(tb.encode(43, f)), v2.boards[i].packets[0].body_hex);
+    return [f.flash_ic_type, f.miso_pin, f.wp_pin, f.hold_pin, f.reserved.slice(0, 2)];
+  });
+  assert.deepEqual(pins, [['0', '12', '13', '14', '00'], ['1', '9', '0', '0', '0a']]);
+});
+
+test('both adapters reject preset schema version 3', () => {
+  const v3 = flashPresets(3);
+  for (const read of [SP.toToolboxPresets, SP.toLightPresets]) {
+    assert.throws(() => read(v3, schema), {
+      message: 'simple-config presets: unsupported schema_version 3; update od-simple-presets.js first'
+    });
+  }
+});
+
+function runPresetScript(script, fn, doc) {
+  const entry = 'import json, runpy, sys\nprint(json.dumps(runpy.run_path(sys.argv[1])[sys.argv[2]](json.loads(sys.argv[3]))))';
+  const file = path.join(__dirname, '..', '.github', 'scripts', script);
+  const result = spawnSync('python3', ['-c', entry, file, fn, JSON.stringify(doc)], { encoding: 'utf8' });
+  assert.ifError(result.error);
+  return result;
+}
+
+test('sync slim keeps v1 and v2 board fields and packets, strips framed_hex, and rejects v3', () => {
+  for (const version of [1, 2]) {
+    const fixture = flashPresets(version);
+    fixture.displays.push({ id: 'panel', drive: { default: { packets: [], framed_hex: '' } } });
+    const result = runPresetScript('sync-simple-config-presets.py', 'slim', fixture);
+    assert.equal(result.status, 0, result.stderr);
+    delete fixture.displays[0].drive.default.framed_hex;
+    assert.deepEqual(JSON.parse(result.stdout), fixture);
+  }
+  const v3 = runPresetScript('sync-simple-config-presets.py', 'slim', flashPresets(3));
+  assert.equal(v3.status, 1);
+  assert.match(v3.stderr, /^unsupported schema_version 3;/);
+});
+
+test('validator reads v2 presets and rejects v3', () => {
+  const read = version => runPresetScript('validate-simple-config-presets.py', 'from_vendored', flashPresets(version));
+  const v2 = read(2);
+  assert.equal(v2.status, 0, v2.stderr);
+  assert.equal(JSON.parse(v2.stdout).driverBoards.length, 2);
+  const v3 = read(3);
+  assert.equal(v3.status, 1);
+  assert.match(v3.stderr, /^unsupported schema_version 3;/);
 });
 
 test('adapter: every board and power packet decodes and re-encodes to its body_hex byte for byte', () => {
