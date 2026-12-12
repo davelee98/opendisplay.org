@@ -146,7 +146,7 @@ test('factory config: burned in only for what an unclaimed display may store', (
     simpleConfigSelections: { driverBoard: {}, display: {}, power: {} },
     document: { getElementById: () => ({ value: '' }) },
     tbDisplayAvailability: () => ({ selectable: true, needsDrive: true, entry: { verified: 'glass' } }),
-    newSetupKey() {}, mergeSimpleConfigToFull() {}, collectPacketBytes: () => [5, 0, 1, 0, 0],
+    tbAssertStorageConfig() {}, newSetupKey() {}, mergeSimpleConfigToFull() {}, collectPacketBytes: () => [5, 0, 1, 0, 0],
     tbCheckConfigSize: () => ({ ok: true }), Uint8Array,
     instances: { packets: [] }, V3, addLog() {}
   });

@@ -10,6 +10,7 @@ const vm = require('node:vm');
 const V3 = require('../httpdocs/js/od-v3.js');
 
 const ROOT = path.join(__dirname, '..', 'httpdocs');
+const toolboxPage = fs.readFileSync(path.join(ROOT, 'firmware', 'toolbox', 'index.html'), 'utf8');
 const presets = require('../httpdocs/js/od-simple-presets.js').toToolboxPresets(
   JSON.parse(fs.readFileSync(path.join(ROOT, 'firmware', 'toolbox', 'simple_config_presets.json'), 'utf8')),
   require('./helpers/toolbox-compose.js').schemaOf());
@@ -96,6 +97,8 @@ function makeWorld({ packets, answer = 'ok', pick = null, firmware = '3.0.0', id
   };
   Object.assign(ctx, typeof page === 'function' ? page(ctx) : page);
   vm.createContext(ctx);
+  const { cut, storageSource } = require('./helpers/toolbox-compose.js');
+  vm.runInContext(storageSource() + '\n' + cut('parseValueToNumber'), ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, 'js', 'toolbox-v3.js'), 'utf8') + '\n;this.__api = { tbConfirmUntested, tbMigrateIfNeeded, tbLoadDriveDb, tbCheckConfigSize, tbTargetGeneration, tbTargetClassInfo, tbAssertConfigFits, tbDropUnsupportedDriveModes, tbSyncDrivePackets, get db() { return tbDriveDb; } };', ctx);
   return { ctx, api: ctx.__api, asked, writes, logs, flashes, get stored() { return stored; } };
 }
@@ -428,6 +431,15 @@ test('migration: the current preset is offered first and recommended; name and W
   const later = makeWorld({ packets: old(), page, answer: 'cancel' });
   assert.equal(await later.api.tbMigrateIfNeeded(), 'declined');
   assert.equal(later.writes.length, 0);
+
+  const original = old();
+  const invalid = makeWorld({ packets: original, page: {
+    applySimpleSelection() {},
+    mergeSimpleConfigToFull() { throw new Error('Invalid preset'); }
+  } });
+  assert.equal(await invalid.api.tbMigrateIfNeeded(), 'failed');
+  assert.equal(invalid.ctx.instances.packets, original);
+  assert.deepEqual(invalid.writes, []);
 });
 
 test('tbUpdateLosesConfig: nRF54 installs from this page always erase (merged hex), 3.x to 3.x included', () => {
@@ -636,4 +648,469 @@ test('the Toolbox page hands the installer\'s close click to the reconfigure aft
   assert.match(page, /tester\.textContent = 'Test it in the BLE Tester';[\s\S]{0,120}tester\.href = displayTesterUrlForDevice\(\);/, 'the BLE Tester link names the display');
   assert.match(page, /toolboxDeviceName\(\)\.trim\(\) \|\| \(typeof tbUpdatedName !== 'undefined' && tbUpdatedName\)/);
   assert.match(page, /function tbContinueSetup\(\) \{\s*if \(typeof tbReconfigAfterUpdate !== 'undefined' && tbReconfigAfterUpdate && toolboxCanUseBluetooth\(\)\) \{\s*tbReconfigureAfterUpdate\(\);/);
+});
+
+const ONE_SD = 'Only one SD card is supported. Remove one of them first.';
+const SD_NOR_ENABLED = 'Open More settings on the SD card and turn off "NOR enabled".';
+const NOR_BYTES = '270001002b010000011200000000000000340000abcdef0000000000000000000000000000555b';
+const flashPacket = (type, fields = {}) => ({ id: '43', fields: { flash_ic_type: type, ...fields } });
+
+function makeStorageWorld() {
+  const { cut, schemaOf } = require('./helpers/toolbox-compose.js');
+  const w = makeWorld({ packets: [], page: { schema: schemaOf() } });
+  const { ctx } = w;
+  const downloads = [];
+  const classes = { add() {}, toggle() {}, contains: () => false };
+  const toolbar = el();
+  ctx.document.querySelector = selector => selector === '.tb-editor-toolbar__main' ? toolbar : null;
+  ctx.document.querySelectorAll = () => [];
+  const createElement = ctx.document.createElement;
+  ctx.document.createElement = tag => tag === 'dialog' ? createElement(tag) : ({
+    tagName: tag.toUpperCase(), classList: classes, children: [], options: [], dataset: {},
+    set innerHTML(_) { this.children.length = 0; },
+    appendChild(child) { this.children.push(child); }, addEventListener() {}, setAttribute() {},
+    querySelectorAll(tag) {
+      return this.children.flatMap(c => c.tagName === tag.toUpperCase() ? [c] : c.querySelectorAll?.(tag) || []);
+    },
+    click() { downloads.push(this.download); }, remove() {}
+  });
+  for (const id of ['editorWriteBtn', 'editorChanges', 'bleConnectionPanel', 'statusText']) {
+    ctx.document.getElementById(id).classList = classes;
+  }
+  const builder = ctx.document.getElementById('builderUI');
+  Object.defineProperties(builder, Object.getOwnPropertyDescriptors(ctx.document.createElement('div')));
+  const notice = ctx.document.getElementById('editorStorageNotice');
+  notice.hidden = true;
+  notice.parentNode = /<section [^>]*id="bleConnectionPanel"[\s\S]*?<\/section>/.exec(toolboxPage)[0]
+    .includes('id="editorStorageNotice"') ? toolbar : null;
+  Object.assign(ctx, {
+    console: { log() {}, warn() {} },
+    TextEncoder, TextDecoder, Uint8Array, editorOpenCards: new Set(), editorBaseline: null,
+    simpleConfigMode: false, tbBluetoothOff: false, toolboxCanUseBluetooth: () => true, atob,
+    EDITOR_GROUPS: [{ title: 'Hardware', pids: ['43'] }],
+    renderPacketCard: () => ctx.document.createElement('section'), renderOpaquePacketsCard() {},
+    editorFieldIsWide: () => false, editorFieldLabel: name => name, editorFieldKey: () => ({}),
+    editorFieldHelp: () => '', editorFieldChanged: () => false, editorEnumOptionText: (_, entry) => entry.name,
+    scheduleEditorBytesRefresh() {}, updateTotalBytesDisplay() {},
+    editorChangeSummary: () => ({ count: ctx.instances.packets.length, groups: ['Hardware'] }),
+    setMode: mode => { ctx.tbMode = mode; },
+    Blob: class { constructor(parts) { this.text = parts.join(''); } },
+    URL: { createObjectURL: blob => { w.exported = JSON.parse(blob.text); return 'blob:config'; }, revokeObjectURL() {} },
+    setTimeout() {}
+  });
+  vm.runInContext([
+    'parseSizeToken', 'comparePacketInstancesById', 'parseValueToBytes', 'numToBytesLE',
+    'crc16ccitt', 'crc16ccittOpenDisplayOuter', 'bytesToHex', 'hexPad',
+    'collectPacketBytes', 'writeConfig', 'writeConfigToDevice', 'exportJsonConfig', 'shareEditorConfig',
+    'editorAddPacket', 'editorRemovePacket', 'renderEditorField', 'editorValidate', 'updateEditorChanges',
+    'importJsonConfig', 'parseRawBytes', 'renderBuilderFromInstances', 'readDeviceConfig', 'refreshEditorBytes',
+    'populateEditorPresetSelect', 'startSimpleAutoInstall', 'shareSimpleConfig', 'renderEditor',
+    'editorPacketLabel', 'schemaPacketDef', 'schemaFieldDef', 'updateEditorDeviceBar',
+    'loadConfigFromUrl', 'isToolboxEncodedConfigParam', 'base64urlDecode'
+  ].map(cut).join('\n'), ctx);
+  w.importPackets = (...packets) => ctx.importJsonConfig({ packets });
+  return Object.assign(w, { downloads, toolbar, notice, builder });
+}
+
+test('Add hardware refuses a second SD and allows additional NOR records', () => {
+  const { ctx, flashes, builder, importPackets } = makeStorageWorld();
+  importPackets({ id: '1', fields: {} });
+  const pickSd = () => {
+    const menu = builder.querySelectorAll('select').find(el => el.className === 'tb-add');
+    const option = menu.querySelectorAll('option').find(o => o.textContent === 'SD card');
+    assert.ok(option, 'SD card is available in Add hardware');
+    menu.value = option.value;
+    menu.onchange();
+    assert.equal(menu.value, '');
+  };
+  pickSd();
+  assert.equal(ctx.instances.packets[1].fields.flash_ic_type, '1');
+  pickSd();
+  ctx.editorAddPacket('43', { flash_ic_type: '0x01' });
+  assert.equal(ctx.instances.packets.length, 2);
+  assert.equal(flashes.at(-1), ONE_SD);
+  ctx.editorAddPacket('43');
+  assert.doesNotThrow(() => ctx.collectPacketBytes(), 'one SD and one NOR');
+  ctx.editorAddPacket('43');
+  assert.equal(ctx.instances.packets.filter(p => p.pid === '43').length, 3, 'no limit on total flash records');
+  assert.doesNotThrow(() => ctx.collectPacketBytes());
+});
+
+test('changing a NOR record to SD keeps its type when an SD card already exists', () => {
+  const { ctx, flashes, importPackets } = makeStorageWorld();
+  importPackets(flashPacket(1), flashPacket('0', { flags: '1' }));
+  const nor = ctx.instances.packets[1];
+  const def = ctx.schema.packet_types[43];
+  const type = def.fields.find(f => f.name === 'flash_ic_type');
+  const row = ctx.renderEditorField(nor, def, type, null, () => {});
+  const select = row.children.find(el => el.tagName === 'SELECT');
+  assert.ok(select.children.some(o => o.value === '1' && o.textContent === 'SD card'));
+  select.value = '1';
+  select.onchange();
+  assert.equal(select.value, '0');
+  assert.equal(nor.fields.flash_ic_type, '0');
+  assert.equal(nor.fields.flags, '1');
+  assert.equal(flashes.at(-1), ONE_SD);
+  ctx.editorRemovePacket(ctx.instances.packets[0].uid);
+  select.value = '1';
+  select.onchange();
+  assert.equal(nor.fields.flash_ic_type, '1', 'the first SD is allowed');
+});
+
+test('import opens both SD records, blocks output, then writes and exports after removal', async () => {
+  const w = makeStorageWorld();
+  const { ctx, flashes, writes, downloads, importPackets, notice, toolbar } = w;
+  ctx.tbMode = 'edit';
+  const el = id => ctx.document.getElementById(id);
+  importPackets(flashPacket('1'));
+  ctx.refreshEditorBytes();
+  assert.match(el('bytesView').textContent, /^[0-9a-f ]+$/i);
+  ctx.bleLib.isConnected = false;
+  ctx.updateEditorDeviceBar();
+  importPackets(flashPacket('0x01'), flashPacket(257, { instance_number: '1' }));
+  assert.equal(ctx.instances.packets.length, 2);
+  assert.equal(toolbar.hidden, true);
+  assert.equal(notice.hidden, false);
+  assert.equal(notice.parentNode?.hidden ?? false, false);
+  assert.equal(notice.textContent, ONE_SD);
+  ctx.bleLib.isConnected = true;
+  ctx.updateEditorDeviceBar();
+  assert.equal(toolbar.hidden, false);
+  assert.equal(el('editorWriteBtn').disabled, true);
+  ctx.refreshEditorBytes();
+  assert.equal(el('bytesView').textContent, ONE_SD);
+  assert.equal(await ctx.writeConfig(), false);
+  assert.equal(flashes.at(-1), ONE_SD);
+  await assert.rejects(ctx.writeConfigToDevice(), { message: ONE_SD });
+  await assert.rejects(ctx.tbWriteAndVerify({ expectDrive: false }), { message: ONE_SD });
+  ctx.exportJsonConfig();
+  assert.equal(flashes.at(-1), ONE_SD);
+  const secret = { pid: '39', fields: { encryption_key: 'test placeholder' } };
+  ctx.instances.packets.push(secret);
+  flashes.length = 0;
+  ctx.shareEditorConfig();
+  assert.deepEqual(flashes, [ONE_SD]);
+  assert.equal(secret.fields.encryption_key, 'test placeholder');
+  ctx.instances.packets.pop();
+  assert.deepEqual(writes, []);
+  assert.deepEqual(downloads, []);
+  ctx.editorRemovePacket(ctx.instances.packets[1].uid);
+  assert.equal(notice.hidden, true);
+  assert.equal(el('editorWriteBtn').disabled, false);
+  assert.equal(await ctx.writeConfig(), true);
+  ctx.exportJsonConfig();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(downloads, ['oep_config.json']);
+  assert.equal(w.exported.packets[0].fields.power_pin, '0');
+  assert.equal(writes[0][12], 0, 'the exported power pin matches the wire default');
+});
+
+test('a NOR config writes the same bytes and an enabled SD card is refused', async () => {
+  const { ctx, writes, flashes, importPackets, notice, toolbar } = makeStorageWorld();
+  const fields = { instance_number: '1', flags: '0x01', mosi_pin: '0x12', miso_pin: '0x34', reserved: 'abcdef' };
+  importPackets(flashPacket('0', fields));
+  assert.equal(await ctx.writeConfig(), true);
+  assert.equal(Buffer.from(writes[0]).toString('hex'), NOR_BYTES);
+  ctx.bleLib.isConnected = false;
+  ctx.updateEditorDeviceBar();
+  importPackets(flashPacket('1', { ...fields, flags: '0x0D' }));
+  assert.equal(toolbar.hidden, true);
+  assert.equal(notice.hidden, false);
+  assert.equal(notice.textContent, SD_NOR_ENABLED);
+  ctx.bleLib.isConnected = true;
+  assert.equal(await ctx.writeConfig(), false);
+  assert.equal(writes.length, 1);
+  assert.equal(flashes.at(-1), SD_NOR_ENABLED);
+  const record = ctx.instances.packets[0];
+  const def = ctx.schema.packet_types[43];
+  const flags = def.fields.find(f => f.name === 'flags');
+  const row = ctx.renderEditorField(record, def, flags, null, ctx.updateEditorChanges);
+  const boxes = row.querySelectorAll('input');
+  assert.deepEqual(boxes.map(box => box.dataset.bit), [0]);
+  boxes[0].checked = false;
+  boxes[0].onchange();
+  assert.equal(record.fields.flags, '12');
+  assert.equal(notice.hidden, true);
+});
+
+function twoSdBytes() {
+  const out = Buffer.concat([Buffer.from([73, 0, 1]), Buffer.from(NOR_BYTES, 'hex').subarray(3, 37),
+    Buffer.from(NOR_BYTES, 'hex').subarray(3, 37), Buffer.alloc(2)]);
+  out[6] = out[40] = 1; // flash_ic_type
+  out[8] = out[42] = 0; // flags
+  out[37] = out[39] = 1; // packet and instance numbers
+  out.writeUInt16LE(V3.outerCrc(out), out.length - 2);
+  return Uint8Array.from(out);
+}
+
+test('an editor config link shows a lasting storage notice while disconnected', async () => {
+  const { ctx, notice, toolbar } = makeStorageWorld();
+  assert.match(toolboxPage, /<div class="bt-notice" id="editorStorageNotice" role="status" hidden>/);
+  ctx.tbMode = 'edit';
+  ctx.bleLib.isConnected = false;
+  ctx.updateEditorDeviceBar();
+  ctx.getUrlParameter = () => Buffer.from(twoSdBytes()).toString('base64url');
+  await ctx.loadConfigFromUrl();
+  assert.equal(toolbar.hidden, true);
+  assert.equal(notice.hidden, false);
+  assert.equal(notice.parentNode?.hidden ?? false, false);
+  assert.equal(notice.textContent, ONE_SD);
+  assert.equal(ctx.instances.packets.length, 2);
+  ctx.editorRemovePacket(ctx.instances.packets[1].uid);
+  assert.equal(notice.hidden, true);
+});
+
+test('device read keeps both SD records and blocks migration before prompting', async () => {
+  const { ctx, api, asked, writes, notice } = makeStorageWorld();
+  ctx.bleLib.readConfig = cb => cb(twoSdBytes(), null);
+  assert.equal(await ctx.readDeviceConfig(), 'ok');
+  assert.equal(ctx.instances.packets.length, 2);
+  assert.equal(notice.hidden, false);
+  assert.equal(notice.textContent, ONE_SD);
+  assert.equal(await api.tbMigrateIfNeeded(), 'blocked');
+  assert.deepEqual(asked, []);
+  assert.deepEqual(writes, []);
+});
+
+test('a preset with two SD records at the same instance is refused before merging or sharing', () => {
+  const { makeToolbox } = require('./helpers/toolbox-compose.js');
+  const fields = { instance_number: '0x0', flash_ic_type: '1' };
+  const board = {
+    id: 'board', flashConfig: fields,
+    extraPackets: [{ pid: '43', fields: { ...fields, miso_pin: '11' } }]
+  };
+  const existing = [{ pid: '43', fields: { instance_number: '0x1', flash_ic_type: '1' } }];
+  assert.throws(() => makeToolbox({}).compose(board, null, null, existing), { message: ONE_SD });
+  assert.equal(existing[0].fields.instance_number, '0x1');
+  const { ctx, flashes } = makeStorageWorld();
+  ctx.simpleConfigSelections.driverBoard = board;
+  ctx.shareSimpleConfig();
+  assert.deepEqual(flashes, [ONE_SD]);
+});
+
+test('a preset replaces an existing SD by type and NOR by instance value', () => {
+  const { makeToolbox } = require('./helpers/toolbox-compose.js');
+  const sd = { instance_number: '0x1', flash_ic_type: '0x01', miso_pin: '11' };
+  const nor = { instance_number: '0x0', flags: '1', miso_pin: '12' };
+  const preserved = { instance_number: '1', flags: '1', miso_pin: '13' };
+  for (const [first, second] of [[sd, nor], [nor, sd]]) {
+    const board = { flashConfig: first, extraPackets: [{ pid: 43, fields: second }] };
+    const existing = [
+      { uid: 'nor', pid: '43', fields: { instance_number: '0', flags: '1' } },
+      { uid: 'sd', pid: 43, fields: { instance_number: '7', flash_ic_type: '1', miso_pin: '10' } },
+      { uid: 'other', pid: '43', fields: preserved }
+    ];
+    const { packets } = makeToolbox({}).compose(board, null, null, existing);
+    assert.deepEqual(packets.filter(p => String(p.pid) === '43').map(p => [p.uid, { ...p.fields }]), [
+      ['nor', nor], ['sd', sd], ['other', preserved]
+    ]);
+  }
+
+  const { ctx, importPackets } = makeStorageWorld();
+  importPackets(flashPacket('1', { instance_number: '7' }), flashPacket('0', preserved));
+  const [oldSd] = ctx.instances.packets;
+  const board = { flashConfig: sd };
+  ctx.applySimpleSelection = () => {};
+  ctx.mergeSimpleConfigToFull = () => {
+    ctx.instances.packets = makeToolbox({}).compose(board, null, null, ctx.instances.packets).packets;
+  };
+  ctx.tbApplyCurrentPreset({ driverBoard: board, display: {} });
+  assert.deepEqual(Array.from(ctx.instances.packets.filter(p => p.pid === '43'), p => ({ ...p.fields })), [sd]);
+  assert.equal(oldSd.fields.instance_number, '7', 'the saved packets stay intact if the new preset write fails');
+});
+
+test('switching to an SD preset in setup replaces the NOR at the same instance', () => {
+  const { makeToolbox } = require('./helpers/toolbox-compose.js');
+  const toolbox = makeToolbox({});
+  const nor = { instance_number: '0', flags: '1', cs_pin: '35' };
+  const other = { instance_number: '2', flags: '1', cs_pin: '34' };
+  const sd = { instance_number: '0x0', flash_ic_type: '1' };
+  const original = toolbox.compose({ flashConfig: nor, extraPackets: [{ pid: '43', fields: other }] }, null, null);
+  const result = toolbox.compose({ flashConfig: sd }, null, null, original.packets);
+  assert.deepEqual(Array.from(result.packets.filter(p => p.pid === '43'), p => ({ ...p.fields })), [sd, other]);
+});
+
+test('switching between reTerminal E1001 and m3-pro-silabs in setup keeps only the selected board flash', () => {
+  const { makeToolbox, schemaOf } = require('./helpers/toolbox-compose.js');
+  const { decodeBody } = require('../httpdocs/js/od-simple-presets.js');
+  const e1001 = {
+    id: 'reterminal-e1001',
+    flashConfig: decodeBody(schemaOf(), 43, '0001000809070e10010000000800000f00000000000000000000000000000000')
+  };
+  const m3 = presets.driverBoards.find(b => b.id === 'm3-pro-silabs');
+  const toolbox = makeToolbox({});
+  for (const [from, to] of [[e1001, m3], [m3, e1001]]) {
+    const { packets } = toolbox.compose(from, null, null);
+    const switched = toolbox.compose(to, null, null, packets);
+    const flash = Array.from(switched.packets.filter(p => p.pid === '43'), p => ({ ...p.fields }));
+    assert.deepEqual(flash, [to.flashConfig], to.id);
+  }
+});
+
+test('a NOR-only preset prefers a same-instance NOR when SD shares that instance', () => {
+  const { makeToolbox } = require('./helpers/toolbox-compose.js');
+  const toolbox = makeToolbox({});
+  const sd = { instance_number: '0x0', flash_ic_type: '1' };
+  const nor = { instance_number: '0x0', flags: '1' };
+  const { packets } = toolbox.compose({ flashConfig: sd, extraPackets: [{ pid: '43', fields: nor }] }, null, null);
+  const replacement = { ...nor, cs_pin: '35' };
+  const result = toolbox.compose({ flashConfig: replacement }, null, null, packets);
+  const flash = Array.from(result.packets.filter(p => p.pid === '43'), p => ({ ...p.fields }));
+  assert.deepEqual(flash, [sd, replacement]);
+});
+
+test('a preset carrying NOR and SD at the same instance keeps both in either order', () => {
+  const { makeToolbox } = require('./helpers/toolbox-compose.js');
+  const toolbox = makeToolbox({});
+  const nor = { instance_number: '0', flags: '1', cs_pin: '35' };
+  const sd = { instance_number: '0x0', flash_ic_type: '1' };
+  for (const [first, second] of [[nor, sd], [sd, nor]]) {
+    const board = { flashConfig: first, extraPackets: [{ pid: '43', fields: second }] };
+    const fresh = toolbox.compose(board, null, null).packets.filter(p => p.pid === '43');
+    assert.deepEqual(Array.from(fresh, p => ({ ...p.fields })), [first, second]);
+    const existing = toolbox.compose({ flashConfig: nor }, null, null).packets;
+    const oldNor = existing.find(p => p.pid === '43');
+    const { packets } = toolbox.compose(board, null, null, existing);
+    const flash = packets.filter(p => p.pid === '43');
+    assert.equal(flash.length, 2);
+    assert.deepEqual({ ...oldNor.fields }, sd, 'the same-instance fallback is used for SD');
+    assert.deepEqual({ ...flash.find(p => p !== oldNor).fields }, nor);
+  }
+});
+
+test('a mixed preset leaves a pre-existing second SD visible for repair', () => {
+  const { makeToolbox } = require('./helpers/toolbox-compose.js');
+  const sd = { instance_number: '0x0', flash_ic_type: '1' };
+  const nor = { instance_number: '0x1', flags: '1' };
+  const existing = [0, 1].map(instance => ({ pid: '43', fields: { ...sd, instance_number: String(instance) } }));
+  const board = { flashConfig: sd, extraPackets: [{ pid: '43', fields: nor }] };
+  assert.throws(() => makeToolbox({}).compose(board, null, null, existing), { message: ONE_SD });
+});
+
+test('setup refuses an invalid link or preset before connecting, and factory config is blocked', async () => {
+  const { ctx, flashes, importPackets } = makeStorageWorld();
+  const statuses = [];
+  let connects = 0, merges = 0;
+  Object.assign(ctx, {
+    tbWantsKey: () => false, tbSharedConfig: null, configureRunning: false,
+    validateWifiUi: () => true, validateFindMyUi: () => true, configKeyHex: () => '', newSetupKey() {},
+    simpleConfigSelections: { driverBoard: {}, display: {}, power: {} },
+    tbDisplayAvailability: () => ({ selectable: true }),
+    updateBackButton() {}, tbClearBusy() {}, updateStepStates() {}, updateProgressBar() {},
+    setSimpleConfigStatus: text => statuses.push(text), TOOLBOX_CONFIGURE_BTN_LABEL: '',
+    connectToBleDevice: async () => { connects++; throw new Error('Stopped at Bluetooth'); },
+    mergeSimpleConfigToFull: () => { merges++; importPackets(flashPacket(1)); }
+  });
+  vm.runInContext('tbFwFactory = {};', ctx);
+  importPackets(flashPacket(1), flashPacket(1));
+  assert.throws(() => ctx.tbFactoryConfigBytes(), { message: ONE_SD });
+  await ctx.startSimpleAutoInstall();
+  assert.equal(statuses.at(-1), ONE_SD);
+  assert.equal(merges, 0);
+
+  ctx.tbSharedConfig = twoSdBytes();
+  await ctx.startSimpleAutoInstall();
+  assert.equal(statuses.at(-1), ONE_SD);
+  assert.equal(connects, 0);
+
+  ctx.tbSharedConfig = null;
+  importPackets(flashPacket(0));
+  ctx.mergeSimpleConfigToFull = () => importPackets(flashPacket(1), flashPacket(1));
+  assert.throws(() => ctx.tbFactoryConfigBytes(), { message: ONE_SD });
+
+  importPackets(flashPacket(0));
+  const before = ctx.instances.packets;
+  Object.assign(ctx, {
+    TOOLBOX_PRESET_CARDS: [{ stem: 'board' }], getPremadeSimplePresets() {},
+    presetTriple: () => ({}), applySimpleSelection() {}
+  });
+  const select = ctx.document.getElementById('editorPresetSelect');
+  ctx.populateEditorPresetSelect();
+  select.value = 'board';
+  select.onchange();
+  assert.equal(ctx.instances.packets, before);
+  assert.equal(flashes.at(-1), ONE_SD);
+
+  const board = { flashConfig: { instance_number: '0x7', flash_ic_type: '1' } };
+  ctx.simpleConfigSelections.driverBoard = board;
+  ctx.mergeSimpleConfigToFull = () => { throw new Error('Preset could not be composed'); };
+  select.value = 'board';
+  select.onchange();
+  assert.equal(ctx.instances.packets, before);
+  assert.equal(flashes.at(-1), 'Preset could not be composed');
+});
+
+test('Start from a known board replaces the previous board flash records', () => {
+  const { makeToolbox } = require('./helpers/toolbox-compose.js');
+  const { ctx, importPackets } = makeStorageWorld();
+  const sd = { instance_number: '0x7', flash_ic_type: '1' };
+  const boards = { 'with-sd': { flashConfig: sd }, 'without-flash': {} };
+  Object.assign(ctx, {
+    TOOLBOX_PRESET_CARDS: Object.keys(boards).map(stem => ({ stem })),
+    getPremadeSimplePresets() {}, presetTriple: stem => stem,
+    applySimpleSelection: stem => { ctx.simpleConfigSelections.driverBoard = boards[stem]; }
+  });
+  ctx.mergeSimpleConfigToFull = () => {
+    const board = ctx.simpleConfigSelections.driverBoard;
+    ctx.instances.packets = makeToolbox({}).compose(board, null, null, ctx.instances.packets).packets;
+  };
+  const select = ctx.document.getElementById('editorPresetSelect');
+  ctx.populateEditorPresetSelect();
+  for (const [stem, expected] of [['with-sd', [sd]], ['without-flash', []]]) {
+    importPackets(flashPacket('0', { instance_number: '0', flags: '1', cs_pin: '35' }));
+    select.value = stem;
+    select.onchange();
+    assert.deepEqual(Array.from(ctx.instances.packets.filter(p => p.pid === '43'), p => ({ ...p.fields })), expected);
+  }
+});
+
+test('only firmware-update recovery replays an invalid backup on its original display', async () => {
+  const { makeToolbox } = require('./helpers/toolbox-compose.js');
+  const { ctx, api, writes, flashes } = makeStorageWorld();
+  const display = makeToolbox({}).encode(32, { panel_ic_type: '0x1e' });
+  const blob = Buffer.concat([twoSdBytes().subarray(0, -2), Buffer.from([2, 32]), display, Buffer.alloc(2)]);
+  blob.writeUInt16LE(blob.length, 0);
+  blob.writeUInt16LE(V3.outerCrc(blob), blob.length - 2);
+  const bytes = Uint8Array.from(blob);
+  const saved = [];
+  ctx.tbReadRawConfig = async () => bytes;
+  ctx.tbDownload = (_, text) => saved.push(text);
+  assert.equal(await ctx.tbBackupConfig(), null);
+  assert.equal(ctx.tbMode, 'edit');
+  assert.equal(ctx.instances.packets.filter(p => p.pid === '43').length, 2);
+  assert.equal(flashes.at(-1), ONE_SD);
+  assert.deepEqual(saved, []);
+
+  ctx.tbMode = 'update';
+  ctx.tbFirmwareVersion = '2.27.0';
+  const backup = await ctx.tbBackupConfig();
+  assert.equal(saved.length, 1);
+  ctx.tbFirmwareVersion = '3.0.0';
+  await api.tbLoadDriveDb();
+  const plan = V3.planMigration({ packets: ctx.instances.packets, gen: 'v3', db: api.db, targetClass: ctx.tbTargetClass() });
+  assert.ok(plan.needed && plan.add.length, 'the saved 2.x config needs panel drive data');
+  ctx.tbPickFile = async () => ({ arrayBuffer: async () => new TextEncoder().encode(saved[0]) });
+  assert.equal(await ctx.tbRestoreConfig(null), 'blocked');
+  assert.equal(ctx.tbMode, 'edit');
+  assert.deepEqual(writes, []);
+
+  ctx.tbMode = 'update';
+  ctx.toolboxDeviceName = () => 'ODanother';
+  assert.equal(await ctx.tbRestoreConfig(backup), 'failed');
+  assert.deepEqual(writes, []);
+
+  ctx.toolboxDeviceName = () => backup.meta.name;
+  assert.equal(await ctx.tbRestoreConfig({ ...backup }), 'blocked');
+  assert.equal(await ctx.tbRestoreConfig(backup), 'blocked', 'the original backup is restricted to update mode');
+  ctx.tbMode = 'update';
+  ctx.toolboxDeviceName = () => '';
+  assert.equal(await ctx.tbRestoreConfig(backup), 'blocked', 'the connected device must have the saved name');
+  assert.deepEqual(writes, []);
+
+  ctx.tbMode = 'update';
+  ctx.toolboxDeviceName = () => backup.meta.name;
+  ctx.tbReadRawConfig = async () => writes.at(-1);
+  assert.equal(await ctx.tbRestoreConfig(backup), 'done');
+  assert.deepEqual(writes, [bytes]);
+  assert.equal(ctx.instances.packets.filter(p => p.pid === '43').length, 2);
 });

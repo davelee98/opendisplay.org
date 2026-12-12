@@ -1876,19 +1876,21 @@ ble_proto:
       name: flash_config
       required: false
       repeatable: true
-      description: External flash config. Enables flash deep-sleep pin sequencing using configured SPI-like
-        pins; ignored when disabled.
+      description: Wiring for SPI NOR flash or an SD card socket. Use at most one SD card record.
       fields:
       - name: instance_number
         size: 1
         description: Unique index (0-based)
       - name: flash_ic_type
         size: 1
-        description: Flash IC type enum (reserved for future)
+        description: Type of external storage
         enum:
           0:
             name: auto
             description: Generic SPI flash deep-sleep command flow
+          1:
+            name: SD card
+            description: SD or SDHC over SPI
       - name: bus_instance
         size: 1
         description: Reserved for future bus binding
@@ -1897,8 +1899,8 @@ ble_proto:
         description: Flash flags (bitfield)
         bits:
           0:
-            name: enabled
-            description: Must be set to enable flash pin config/deep-sleep sequence
+            name: NOR enabled
+            description: Enables NOR commands. Leave clear for an SD card.
           1:
             name: reserved_1
           2:
@@ -1924,10 +1926,10 @@ ble_proto:
         description: SPI CS pin (0xPN)
       - name: power_pin
         size: 1
-        description: Optional power enable pin (reserved in current firmware)
+        description: SD power switch pin. 0 or 0xFF means no switch. Unused for NOR.
       - name: power_active
         size: 1
-        description: Power pin polarity (reserved in current firmware)
+        description: Level that powers the SD card (0 for low, 1 for high). Unused for NOR.
       - name: power_on_delay_ms
         size: 1
         description: Power-on delay before first command (reserved in current firmware)
@@ -1936,10 +1938,10 @@ ble_proto:
         description: Power-off delay after command (reserved in current firmware)
       - name: mode
         size: 1
-        description: Flash mode selector (reserved for future)
+        description: SD bus mode. Set to 0 for SPI. Reserved for NOR.
       - name: miso_pin
         size: 1
-        description: SPI MISO pin (0xPN); 0 or 0xFF = unused
+        description: SPI MISO pin (SD DAT0 / DO). Required for SD. 0 or 0xFF means unwired.
       - name: wp_pin
         size: 1
         description: SPI WP (IO2) pin (0xPN); 0 or 0xFF = unused
