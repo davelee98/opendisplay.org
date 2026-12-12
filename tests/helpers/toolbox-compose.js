@@ -19,6 +19,13 @@ const FUNCTIONS = [
 ];
 const CONSTANTS = ['OD_COMM_MODE_WIFI', 'OD_LED_FLAG_BUTTON_PRESS', 'OD_BUZZER_FLAG_BUTTON_PRESS'];
 
+function storageSource() {
+  return [constant('TB_ONE_SD_CARD'), ...[
+    'editorFlashByte', 'editorIsSdCard', 'tbStorageConfigError', 'tbAssertStorageConfig',
+    'tbPresetFlashPackets'
+  ].map(cut)].join('\n');
+}
+
 /** The source of `function name(...) {...}` in the page (brace-matched, strings skipped). */
 function cut(name) {
   const re = new RegExp('^(?:async )?function ' + name + '\\s*\\(', 'm');
@@ -97,15 +104,15 @@ function makeToolbox({ presets, gen = 'v3', cls = 'default', driveDb = null }) {
     }
   };
   vm.createContext(ctx);
-  const src = CONSTANTS.map(constant).join('\n') + '\n' + FUNCTIONS.map(cut).join('\n')
+  const src = storageSource() + '\n' + CONSTANTS.map(constant).join('\n') + '\n' + FUNCTIONS.map(cut).join('\n')
     + '\nthis.__api = { mergeSimpleConfigToFull, collectPacketBytes };';
   vm.runInContext(src, ctx);
   // collectPacketBytes reads the version from the builder container.
   ctx.document.getElementById = () => ({});
   return {
     /** The packets and bytes for one choice (hardware only: no Wi-Fi, key or Find My). */
-    compose(board, display, power) {
-      ctx.instances = { packets: [] };
+    compose(board, display, power, existing = []) {
+      ctx.instances = { packets: existing };
       ctx.simpleConfigSelections = { driverBoard: board, display, power };
       ctx.__api.mergeSimpleConfigToFull({ hardwareOnly: true });
       const packets = ctx.instances.packets;
@@ -121,4 +128,4 @@ function makeToolbox({ presets, gen = 'v3', cls = 'default', driveDb = null }) {
   };
 }
 
-module.exports = { makeToolbox, schemaOf, cut };
+module.exports = { makeToolbox, schemaOf, cut, storageSource };

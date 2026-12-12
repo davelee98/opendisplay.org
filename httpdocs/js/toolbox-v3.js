@@ -11,7 +11,7 @@
 /* global OpenDisplayV3, instances:writable, schema, bleLib, simpleConfigPresets, simpleConfigSelections,
    tbFirmwareVersion, tbMode, addLog, tbFlash, collectPacketBytes, parseRawBytes, renderEditor,
    editorMarkClean, toolboxDeviceName, connectToBleDevice, ensureAuthenticatedOnDemand, isAuthError,
-   updateTotalBytesDisplay, renderDeviceHome, tbScreen */
+   tbStorageConfigError, tbAssertStorageConfig, setMode, renderDeviceHome, tbScreen */
 'use strict';
 
 const V3 = OpenDisplayV3;
@@ -513,7 +513,11 @@ async function tbReadBackAfterWrite() {
 /** Write the editor model, read it back, and check the device kept exactly that. */
 async function tbWriteAndVerify({ expectDrive }) {
   tbDropUnsupportedDriveModes();
-  const bytes = new Uint8Array(collectPacketBytes());
+  const bytes = collectPacketBytes();
+  if (!bytes) throw new Error('No packet built');
+  return tbWriteBytesAndVerify(Uint8Array.from(bytes), expectDrive);
+}
+async function tbWriteBytesAndVerify(bytes, expectDrive) {
   tbAssertConfigFits(bytes);
   bleLib.lastWrittenConfig = null;
   await tbWriteRawConfig(bytes);
@@ -706,7 +710,6 @@ function tbApplyCurrentPreset(ident) {
   if (led && oldLed && typeof OD_LED_FLAG_BUTTON_PRESS === 'number') tbCarryFlagBit(led.fields, oldLed.fields, 'led_flags', OD_LED_FLAG_BUTTON_PRESS);
   const buzzer = first(pk, '41');
   if (buzzer && oldBuzzer && typeof OD_BUZZER_FLAG_BUTTON_PRESS === 'number') tbCarryFlagBit(buzzer.fields, oldBuzzer.fields, 'flags', OD_BUZZER_FLAG_BUTTON_PRESS);
-  return old;
 }
 /**
  * Offer the current presets first, and recommend them: a config made for 2.x misses what the
@@ -734,10 +737,10 @@ async function tbOfferCurrentPreset(ident, opts) {
   if (!ans.ok) return 'declined';
   const avail = tbDisplayAvailability(ident.display, tbDeviceGeneration(), ident.driverBoard);
   if (avail.needsDrive && !(await tbConfirmUntested(avail.entry, ident.display.name))) return 'declined';
-  let before = null;
+  const before = instances.packets;
   tbMigrationInFlight = true;
   try {
-    before = tbApplyCurrentPreset(ident);
+    tbApplyCurrentPreset(ident);
     addLog('Writing the configuration rebuilt from the current preset (' + label + ')…', 'info');
     const back = await tbWriteAndVerify({ expectDrive: true });
     parseRawBytes(back);
@@ -750,7 +753,7 @@ async function tbOfferCurrentPreset(ident, opts) {
     return 'done';
   } catch (err) {
     if (err && err.tbUnverified) { renderEditor(); tbFlash(err.message, 'info'); return 'unverified'; }
-    if (before) instances.packets = before;
+    instances.packets = before;
     renderEditor();
     addLog('Writing the current preset failed: ' + (err && err.message ? err.message : err), 'error');
     tbFlash('Writing the current preset failed: ' + (err && err.message ? err.message : err));
@@ -766,6 +769,8 @@ async function tbMigrateIfNeeded(opts = {}) {
   if (!tbStandardPermissions().presets) return 'none';
   const gen = tbDeviceGeneration();
   if (!V3.isConfigDriven(gen) || !instances || !instances.packets) return 'none';
+  const storageError = tbStorageConfigError();
+  if (storageError) { tbFlash(storageError); return 'blocked'; }
   if (!tbDriveDb) await tbLoadDriveDb();
   // The firmware's own verdict and target, when it has them (READ_IDENT; 3.x only, so 2.x devices
   // never wait on a silent opcode). Without it the config check and the chip family decide.
@@ -862,6 +867,21 @@ function tbDownload(name, text) {
 async function tbBackupConfig() {
   if (!bleLib || !bleLib.isConnected) await connectToBleDevice();
   const bytes = await tbReadRawConfig();
+  // An update needs a recovery copy of the original bytes, even if the editor can't write them.
+  if (tbMode !== 'update') {
+    const flash = V3.walkConfig(bytes, tbLegacySize).packets.filter(p => p.id === 0x2B).map(p => {
+      const body = V3.hexToBytes(p.body);
+      return { pid: '43', fields: { flash_ic_type: body[1], flags: body[3] } };
+    });
+    const storageError = tbStorageConfigError(flash);
+    if (storageError) {
+      parseRawBytes(bytes);
+      editorMarkClean();
+      setMode('edit', { push: true });
+      tbFlash(storageError);
+      return null;
+    }
+  }
   const meta = { name: toolboxDeviceName() || '', firmware: tbFirmwareVersion || '', target: tbConfigTarget() };
   const text = V3.makeBackup(bytes, meta);
   tbLastBackup = { bytes, meta, savedAt: Date.now() };
@@ -879,8 +899,8 @@ function tbPickFile() {
   });
 }
 /**
- * Write a saved config back. On a 3.x device a 2.x config is migrated on the way (confirmed in
- * the dialog); on a 2.x device it is written as it was saved.
+ * Write a saved config back to a device running firmware 3.x. A 2.x config gets panel drive
+ * data after confirmation, except when replaying the original backup for update recovery.
  * @param {{bytes:Uint8Array}|null} backup tbLastBackup, or null to ask for a file
  */
 async function tbRestoreConfig(backup) {
@@ -900,19 +920,30 @@ async function tbRestoreConfig(backup) {
     return 'failed';
   }
   parseRawBytes(parsed.bytes);
+  const storageError = tbStorageConfigError();
+  // Only the in-memory backup read before this display's update can bypass editor validation.
+  // Replay the saved bytes so recovery can leave the display with its own settings after an erase.
+  const recoverOriginal = storageError && tbMode === 'update' && backup === tbLastBackup && from && from === to;
+  if (storageError && !recoverOriginal) {
+    editorBaseline = null;
+    setMode('edit', { push: true });
+    tbFlash(storageError);
+    return 'blocked';
+  }
   const gen = tbDeviceGeneration();
-  if (V3.isConfigDriven(gen)) {
+  if (!recoverOriginal && V3.isConfigDriven(gen)) {
     const plan = V3.planMigration({ packets: instances.packets, gen, db: tbDriveDb, targetClass: tbTargetClass(), ...tbMigrationFacts() });
     if (plan.needed) return tbMigrateIfNeeded({ restoring: true });
   }
   const ans = await tbAskMigration({
     title: 'Restore the saved settings?',
     text: 'This replaces the configuration on ' + (toolboxDeviceName() || 'the display') + ' with the saved one.',
-    lines: [], okLabel: 'Restore'
+    lines: recoverOriginal ? [storageError, 'After restoring, fix the storage settings in the editor.'] : [],
+    okLabel: 'Restore'
   });
   if (!ans.ok) return 'declined';
   try {
-    const back = await tbWriteAndVerify({ expectDrive: false });
+    const back = recoverOriginal ? await tbWriteBytesAndVerify(parsed.bytes, false) : await tbWriteAndVerify({ expectDrive: false });
     parseRawBytes(back);
     editorMarkClean();
     renderEditor();
@@ -1068,6 +1099,7 @@ function tbFactoryConfigBytes() {
   if (findMy && findMy.value.trim()) return null;
   const avail = tbDisplayAvailability(b.display);
   if (!avail.selectable || (avail.needsDrive && !(avail.entry && avail.entry.verified === 'glass'))) return null;
+  tbAssertStorageConfig();
   newSetupKey();
   mergeSimpleConfigToFull();
   // The UI switches are off, but a packet left in the editor model could still carry a secret; the
@@ -1098,7 +1130,8 @@ function tbPrepareFactoryInstall(kind) {
     record = bytes && V3.factoryConfigRecord(bytes, f.region.size);
     if (record && kind === 'nrf54') nrf54Installer.setHex(V3.hexWithRecord(f.hexText, f.region.offset, record));
   } catch (e) {
-    addLog('Factory config: ' + (e && e.message ? e.message : e) + '. The settings are written over Bluetooth instead.', 'warning');
+    if (e && e.tbFriendly) tbFlash(e.message);
+    else addLog('Factory config: ' + (e && e.message ? e.message : e) + '. The settings are written over Bluetooth instead.', 'warning');
     if (kind === 'nrf54' && nrf54Installer) nrf54Installer.setHex(f.plain);
     return;
   }

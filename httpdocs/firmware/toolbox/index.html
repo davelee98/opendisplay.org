@@ -407,6 +407,7 @@
         <button type="button" class="bt-btn bt-btn--outline" id="editorRestartBtn">Restart device</button>
       </div>
 
+      <div class="bt-notice" id="editorStorageNotice" role="status" hidden></div>
       <div id="builderUIPanel"><div id="builderUI" class="tb-editor">(Loading…)</div></div>
 
       <details class="tb-fold tb-devfold" id="editorDeveloperFold">
@@ -932,11 +933,14 @@ async function writeConfig() {
     addLog("Cannot write config: Not connected.", 'error');
     return false;
   }
-  if (typeof tbDropUnsupportedDriveModes === 'function') tbDropUnsupportedDriveModes();
-  const packetBytes = collectPacketBytes();
-  if (!packetBytes) return false;
+  let packetBytes;
   // Size, drive fit and secrets: the same checks as writeConfigToDevice (M7: the secrets check was missing).
-  try { tbAssertConfigFits(packetBytes); } catch (e) {
+  try {
+    if (typeof tbDropUnsupportedDriveModes === 'function') tbDropUnsupportedDriveModes();
+    packetBytes = collectPacketBytes();
+    if (!packetBytes) return false;
+    tbAssertConfigFits(packetBytes);
+  } catch (e) {
     addLog(e.message, 'error'); tbFlash(e.message); return false;
   }
   addLog("Writing config to device...", 'info');
@@ -1358,7 +1362,7 @@ const EDITOR_FIELD_LABELS = {
   nfc_ic_type: 'NFC chip', bus_instance: 'Bus', field_detect_pin: 'Field detect', field_detect_mode: 'Field detect mode',
   field_detect_active: 'Field detect level', field_detect_debounce_ms: 'Debounce (ms)', power_pin: 'Power', power_active: 'Power level',
   power_on_delay_ms: 'Power-on delay (ms)', power_off_delay_ms: 'Power-off delay (ms)', adv_button_byte_index: 'Button data byte', adv_button_button_id: 'Button ID',
-  flash_ic_type: 'Flash chip', mosi_pin: 'MOSI', sck_pin: 'SCK', miso_pin: 'MISO', wp_pin: 'WP', hold_pin: 'HOLD', mode: 'Mode',
+  flash_ic_type: 'Storage type', mosi_pin: 'MOSI', sck_pin: 'SCK', miso_pin: 'MISO', wp_pin: 'WP', hold_pin: 'HOLD', mode: 'Mode',
   fmdn_k: 'FMDN K', fmdn_curve: 'FMDN curve', eik: 'EIK', net_a_adv_key: 'Network A advertising key', time_base_unix: 'Time base (Unix)',
   net_a_time_base: 'Network A time base', advertisement_key: 'Advertising key'
 };
@@ -1493,6 +1497,7 @@ function editorSummary(inst) {
     case '37': parts.push(en('input_type')); break;
     case '38': if (v('ssid')) parts.push('“' + v('ssid') + '”'); break;
     case '39': parts.push(num('encryption_enabled') ? 'on' : 'off'); break;
+    case '43': if (editorIsSdCard(inst.pid, v('flash_ic_type'))) parts.push('SD card'); break;
     case '44': parts.push(v('friendly_name') || v('model_name') || ''); break;
   }
   const text = parts.filter(Boolean).join(' · ');
@@ -1544,10 +1549,16 @@ function editorChangeSummary() {
 }
 function updateEditorChanges() {
   const el = document.getElementById('editorChanges');
+  const storageNotice = document.getElementById('editorStorageNotice');
   const btn = document.getElementById('editorWriteBtn');
   const { count, groups } = editorChangeSummary();
   const invalid = document.querySelectorAll('#builderUI .tb-field.is-invalid').length;
+  const storageError = tbStorageConfigError();
   const connected = !!(bleLib && bleLib.isConnected);
+  if (storageNotice) {
+    storageNotice.textContent = storageError;
+    storageNotice.hidden = !storageError;
+  }
   if (el) {
     el.textContent = invalid ? invalid + ' field' + (invalid > 1 ? 's need' : ' needs') + ' fixing'
       : !editorBaseline ? ''
@@ -1558,7 +1569,7 @@ function updateEditorChanges() {
   scheduleEditorBytesRefresh();
   // A button that's busy or showing how the last action went keeps its label until that clears.
   if (btn && !btn.classList.contains('is-busy') && !btn.classList.contains('is-done') && !btn.classList.contains('is-failed')) {
-    btn.disabled = !connected || !count || !!invalid;
+    btn.disabled = !connected || !count || !!(storageError || invalid);
     // Nothing read yet: the whole configuration gets written, so a change count means nothing.
     btn.textContent = count && editorBaseline ? 'Write ' + count + (count === 1 ? ' change' : ' changes') : 'Write to device';
     btn.title = connected ? '' : 'Connect a device first';
@@ -1595,12 +1606,38 @@ function renderBuilder() {
 function renderBuilderFromInstances() {
   renderEditor();
 }
-function editorAddPacket(pid) {
+const TB_ONE_SD_CARD = 'Only one SD card is supported. Remove one of them first.';
+function editorFlashByte(value) {
+  return Math.floor(typeof value === 'number' ? value : parseValueToNumber(value)) & 0xFF;
+}
+function editorIsSdCard(pid, type) {
+  // Count what the encoder will write into the one-byte type field.
+  return String(pid) === '43' && editorFlashByte(type) === 1;
+}
+function tbStorageConfigError(packets = instances.packets) {
+  const cards = (packets || []).filter(p => editorIsSdCard(p.pid, p.fields?.flash_ic_type));
+  if (cards.length > 1) return TB_ONE_SD_CARD;
+  if (cards.some(p => editorFlashByte(p.fields.flags) & 1)) return 'Open More settings on the SD card and turn off "NOR enabled".';
+  return '';
+}
+function tbAssertStorageConfig(packets) {
+  const message = tbStorageConfigError(packets);
+  if (message) {
+    const err = new Error(message);
+    err.tbFriendly = true;
+    throw err;
+  }
+}
+function editorAddPacket(pid, fields = {}) {
   const def = schema.packet_types[pid];
   if (!def) return;
   const existing = instances.packets.filter(p => String(p.pid) === String(pid));
   if (!def.repeatable && existing.length) return;
-  const inst = { uid: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), pid: String(pid), fields: {} };
+  if (editorIsSdCard(pid, fields.flash_ic_type) && existing.some(p => editorIsSdCard(p.pid, p.fields.flash_ic_type))) {
+    tbFlash(TB_ONE_SD_CARD);
+    return;
+  }
+  const inst = { uid: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), pid: String(pid), fields };
   if (def.fields.some(f => f.name === 'instance_number')) inst.fields.instance_number = String(existing.length);
   instances.packets.push(inst);
   editorOpenCards.add(inst.uid);
@@ -1634,7 +1671,10 @@ function renderEditor() {
       .sort((a, b) => pids.indexOf(String(a.pid)) - pids.indexOf(String(b.pid)) || comparePacketInstancesById(a, b))
       .forEach(inst => container.appendChild(renderPacketCard(inst, group)));
     pids.filter(pid => schema.packet_types[pid].repeatable || !instances.packets.some(p => String(p.pid) === pid))
-      .forEach(pid => addable.push([group.title, pid]));
+      .forEach(pid => {
+        addable.push([group.title, pid, editorPacketLabel(pid)]);
+        if (pid === '43' && schemaFieldDef(pid, 'flash_ic_type')?.enum?.[1]) addable.push([group.title, 'sd-card', 'SD card']);
+      });
   });
   if (addable.length) {
     const add = document.createElement('div');
@@ -1644,14 +1684,18 @@ function renderEditor() {
     sel.setAttribute('aria-label', 'Add hardware');
     sel.innerHTML = '<option value="">+ Add hardware or a feature…</option>';
     let og = null;
-    addable.forEach(([title, pid]) => {
+    addable.forEach(([title, value, label]) => {
       if (!og || og.label !== title) { og = document.createElement('optgroup'); og.label = title; sel.appendChild(og); }
       const o = document.createElement('option');
-      o.value = pid;
-      o.textContent = editorPacketLabel(pid);
+      o.value = value;
+      o.textContent = label;
       og.appendChild(o);
     });
-    sel.onchange = () => { if (sel.value) editorAddPacket(sel.value); };
+    sel.onchange = () => {
+      if (sel.value === 'sd-card') editorAddPacket('43', { flash_ic_type: '1' });
+      else if (sel.value) editorAddPacket(sel.value);
+      sel.value = '';
+    };
     add.appendChild(sel);
     container.appendChild(add);
   }
@@ -1867,7 +1911,15 @@ function renderEditorField(inst, def, f, body, onChange, opts) {
   }
   const error = document.createElement('p');
   error.className = 'tb-field__error';
+  let control;
   const commit = (value) => {
+    if (f.name === 'flash_ic_type' && editorIsSdCard(inst.pid, value)
+        && instances.packets.some(p => p !== inst && editorIsSdCard(p.pid, p.fields.flash_ic_type))) {
+      const previous = parseValueToNumber(inst.fields[f.name]);
+      control.value = previous == null ? '' : String(previous);
+      tbFlash(TB_ONE_SD_CARD);
+      return;
+    }
     inst.fields[f.name] = value;
     const msg = editorValidate(f, value);
     error.textContent = msg;
@@ -1875,7 +1927,6 @@ function renderEditorField(inst, def, f, body, onChange, opts) {
     row.classList.toggle('is-changed', editorFieldChanged(inst, f));
     onChange();
   };
-  let control;
   if (f.bits) {
     control = document.createElement('div');
     control.className = 'tb-bits';
@@ -1980,6 +2031,7 @@ function comparePacketInstancesById(a, b) {
 // Serializes the editor model as it is. (Setup merges the hardware choice in explicitly before writing;
 // doing it here too silently replaced shared configurations with the preset.)
 function collectPacketBytes(){ if(!schema) { tbFlash('The configuration schema is still loading.'); return null; }
+  tbAssertStorageConfig();
   // 0x02 byte 16 (firmware_flags) goes back as the device reported it (OpenDisplay § 11.2 MUST 13).
   if (typeof tbPreserveFirmwareFlags === 'function') tbPreserveFirmwareFlags();
   const container = document.getElementById('builderUI'); const version = container._getVersion ? container._getVersion() : schema.version||1;
@@ -2111,15 +2163,19 @@ function refreshEditorBytes() {
     view.textContent = bytesToHex(out);
     updateTotalBytesDisplay();
   } catch (e) {
-    view.textContent = 'Couldn\u2019t build: ' + e;
+    document.getElementById('bytesCounter')?.remove();
+    view.textContent = e.tbFriendly ? e.message : 'Couldn\u2019t build: ' + e;
   }
 }
-document.getElementById('exportJsonBtn').onclick = ()=>{
-  // If in simple config mode, merge config first
-  if (simpleConfigMode && simpleConfigSelections.driverBoard && 
+document.getElementById('exportJsonBtn').onclick = exportJsonConfig;
+function exportJsonConfig() {
+  // If in simple config mode, merge config first.
+  if (simpleConfigMode && simpleConfigSelections.driverBoard &&
       simpleConfigSelections.display && simpleConfigSelections.power) {
     mergeSimpleConfigToFull();
   }
+  const storageError = tbStorageConfigError();
+  if (storageError) { tbFlash(storageError); return; }
   if (!schema || !instances.packets || !instances.packets.length) {
     tbFlash('Nothing to export yet: read a device or start from a known board.');
     return;
@@ -2128,12 +2184,18 @@ document.getElementById('exportJsonBtn').onclick = ()=>{
     version: schema.version || 1,
     minor_version: schema.minor_version || 0,
     packets: instances.packets.map(inst => {
-      // Log each packet's fields for debugging
-      console.log(`Exporting packet ${inst.pid}:`, inst.fields);
+      let fields = inst.fields;
+      if (editorIsSdCard(inst.pid, fields.flash_ic_type)) {
+        fields = { ...fields };
+        // Carry the wire defaults in JSON, including an unwired SD power pin.
+        schema.packet_types[inst.pid].fields.forEach(f => {
+          if (parseSizeToken(f.size) === 1) fields[f.name] = String(editorFlashByte(fields[f.name]));
+        });
+      }
       return {
         id: inst.pid,
         name: schema.packet_types[inst.pid]?.name || 'Unknown',
-        fields: inst.fields
+        fields
       };
     }),
     exported_at: new Date().toISOString(),
@@ -2150,7 +2212,7 @@ document.getElementById('exportJsonBtn').onclick = ()=>{
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
-};
+}
 document.getElementById('importJsonBtn').onclick = ()=>{
   const input = document.createElement('input');
   input.type = 'file';
@@ -2172,7 +2234,8 @@ document.getElementById('importJsonBtn').onclick = ()=>{
   };
   input.click();
 };
-document.getElementById('shareConfigBtn').onclick = ()=>{
+document.getElementById('shareConfigBtn').onclick = shareEditorConfig;
+function shareEditorConfig() {
   if (!schema || !instances.packets || !instances.packets.length) {
     tbFlash('Nothing to share yet: read a device or start from a known board.');
     return;
@@ -2181,8 +2244,10 @@ document.getElementById('shareConfigBtn').onclick = ()=>{
   const sec = instances.packets.find(p => String(p.pid) === '39');
   const realKey = sec ? sec.fields.encryption_key : null;
   if (sec) sec.fields.encryption_key = '0'.repeat(32);
-  const packetBytes = collectPacketBytes();
-  if (sec) sec.fields.encryption_key = realKey;
+  let packetBytes;
+  try { packetBytes = collectPacketBytes(); }
+  catch (e) { tbFlash(e.message); return; }
+  finally { if (sec) sec.fields.encryption_key = realKey; }
   if (!packetBytes) return;
   const url = new URL(window.location);
   ['mode', 'driver', 'display', 'power', 'simple', 'device', 'filter', 'key'].forEach(k => url.searchParams.delete(k));
@@ -2193,7 +2258,7 @@ document.getElementById('shareConfigBtn').onclick = ()=>{
     btn.textContent = 'Link copied';
     setTimeout(() => { btn.textContent = 'Copy link'; }, 2000);
   }).catch(() => tbFlash('Copy the link from the address bar.', 'info'));
-};
+}
 // Preset cards. Board/display/power come from the shared table in ble-common.js
 // (PREMADE_SIMPLE_PRESETS), so ?config=<name> links and these cards always agree.
 const TOOLBOX_PRESET_CARDS = [
@@ -3469,6 +3534,8 @@ function shareSimpleConfig() {
     tbFlash('Choose your hardware first.', 'info');
     return;
   }
+  const storageError = tbStorageConfigError(tbPresetFlashPackets(simpleConfigSelections.driverBoard));
+  if (storageError) { tbFlash(storageError); return; }
   
   const url = new URL(window.location);
   // Remove old config parameter if present (to avoid conflicts)
@@ -3990,9 +4057,11 @@ async function startSimpleAutoInstall() {
       if (sec && configEncryptionEnabled()) sec.fields.encryption_key = tbRandomKeyHex();
       lastAutoInstallRedirectKeyHex = configKeyHex() || null;
     } else {
+      tbAssertStorageConfig();
       newSetupKey();
       mergeSimpleConfigToFull();
     }
+    tbAssertStorageConfig();
     step(8, 'Choose your display in the list\u2026');
     await connectToBleDevice();
     tbConnectTarget = null;
@@ -4277,12 +4346,21 @@ function enumEntryLabel(entry) {
   return '';
 }
 
+function tbPresetFlashPackets(board) {
+  const packets = [];
+  if (board?.flashConfig) packets.push({ pid: '43', fields: board.flashConfig });
+  return packets.concat((board?.extraPackets || []).filter(p => String(p.pid) === '43'));
+}
+
 function mergeSimpleConfigToFull(opts) {
   opts = opts || {};
   if (!schema) {
     tbFlash('The configuration schema is still loading.');
     return;
   }
+  // Check before merging by instance number, which can otherwise overwrite a second record.
+  const flashPackets = tbPresetFlashPackets(simpleConfigSelections.driverBoard);
+  tbAssertStorageConfig(flashPackets);
   
   // Don't clear all packets - merge with existing ones
   // Only add packets that don't already exist or update existing ones
@@ -4485,16 +4563,26 @@ function mergeSimpleConfigToFull(opts) {
     }
   }
 
-  // Add flash_config packet if driver board has flash configuration
-  if (simpleConfigSelections.driverBoard && simpleConfigSelections.driverBoard.flashConfig) {
-    const existingFlash = instances.packets.find(p => p.pid === '43' && p.fields.instance_number === '0x0');
+  // Reserve SD by type, then instance. NOR prefers NOR at its instance and replaces SD only in NOR-only presets.
+  const presetSd = flashPackets.find(p => editorIsSdCard(p.pid, p.fields.flash_ic_type));
+  const sdInstance = parseValueToNumber(presetSd?.fields.instance_number) ?? 0;
+  const sdTarget = presetSd && (instances.packets.find(p => editorIsSdCard(p.pid, p.fields?.flash_ic_type))
+    || instances.packets.find(p => String(p.pid) === '43'
+      && (parseValueToNumber(p.fields.instance_number) ?? 0) === sdInstance));
+  for (const { fields } of flashPackets) {
+    const sd = editorIsSdCard('43', fields.flash_ic_type);
+    const instNum = parseValueToNumber(fields.instance_number) ?? 0;
+    const sameSlot = instances.packets.filter(p => p !== sdTarget && String(p.pid) === '43'
+      && (parseValueToNumber(p.fields.instance_number) ?? 0) === instNum);
+    const existingFlash = sd ? sdTarget : sameSlot.find(p => !editorIsSdCard(p.pid, p.fields.flash_ic_type))
+      || (presetSd ? undefined : sameSlot[0]);
     if (existingFlash) {
-      existingFlash.fields = { ...simpleConfigSelections.driverBoard.flashConfig };
+      existingFlash.fields = { ...fields };
     } else {
       const flashInst = {
         uid: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
         pid: '43',
-        fields: { ...simpleConfigSelections.driverBoard.flashConfig }
+        fields: { ...fields }
       };
       instances.packets.push(flashInst);
     }
@@ -4554,6 +4642,7 @@ function mergeSimpleConfigToFull(opts) {
 
   if (simpleConfigSelections.driverBoard && simpleConfigSelections.driverBoard.extraPackets) {
     simpleConfigSelections.driverBoard.extraPackets.forEach(function (ep) {
+      if (String(ep.pid) === '43') return;
       const instNum = ep.fields && ep.fields.instance_number != null ? ep.fields.instance_number : '0x0';
       const existing = instances.packets.find(function (p) {
         return p.pid === ep.pid && (p.fields.instance_number || '0x0') === instNum;
@@ -4803,7 +4892,9 @@ function setMode(mode, opts) {
   if (mode === 'edit') {
     if (!instances.packets || !instances.packets.length) {
       // Carry the hardware chosen in setup into the editor as a starting point.
-      if (simpleConfigSelections.driverBoard) mergeSimpleConfigToFull();
+      if (simpleConfigSelections.driverBoard) {
+        try { mergeSimpleConfigToFull(); } catch (e) { tbFlash(e.message); }
+      }
     }
     renderEditor();
     updateEditorDeviceBar();
@@ -5037,9 +5128,9 @@ function updateSettingsScreen() {
   document.querySelector('#toolboxStep3 .bt-card__head h2').textContent = tbSharedConfig ? 'Apply the configuration' : 'Set it up over Bluetooth';
   if (tbSharedConfig) {
     if (!configureRunning) btn.textContent = connected ? 'Apply to ' + (toolboxDeviceName() || 'the display') : 'Connect and apply';
-    hint.textContent = connected
+    hint.textContent = tbStorageConfigError() || (connected
       ? 'Replaces its current settings. It restarts afterwards.'
-      : 'Keep it nearby. In the list, pick the name starting with OD.';
+      : 'Keep it nearby. In the list, pick the name starting with OD.');
     return;
   }
   if (!configureRunning) btn.textContent = connected ? 'Set up ' + (toolboxDeviceName() || 'the display') : TOOLBOX_CONFIGURE_BTN_LABEL;
@@ -5075,6 +5166,8 @@ function tbLoadSharedConfig() {
   }
   editorBaseline = null;
   renderSharedCard();
+  const storageError = tbStorageConfigError();
+  if (storageError) tbFlash(storageError);
 }
 // Plain-language summary of the configuration currently in the editor model.
 function tbConfigFacts() {
@@ -5526,8 +5619,16 @@ function populateEditorPresetSelect() {
     // (Wi-Fi, security, Find My, action table, unknown packets). Drive packets are replaced by
     // mergeSimpleConfigToFull itself.
     const presetOwned = new Set(['1', '2', '4', '32', '33', '35', '36', '37', '40', '41', '42', '43', '44']);
-    instances.packets = instances.packets.filter(p => !presetOwned.has(String(p.pid)));
-    mergeSimpleConfigToFull({ hardwareOnly: true });
+    const before = instances.packets;
+    instances.packets = before.filter(p => !presetOwned.has(String(p.pid))).map(p => ({ ...p, fields: { ...p.fields } }));
+    try {
+      mergeSimpleConfigToFull({ hardwareOnly: true });
+      tbAssertStorageConfig();
+    } catch (e) {
+      instances.packets = before;
+      tbFlash(e.message);
+      return;
+    }
     renderEditor();
     updateEditorDeviceBar();
   };
